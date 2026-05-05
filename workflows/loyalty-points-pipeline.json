@@ -1,0 +1,292 @@
+{
+  "name": "Loyalty Points Intelligence Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "={{ $env.LIVELO_URL }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "{\n  \"accept\": \"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\",\n  \"accept-language\": \"pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7\",\n  \"cache-control\": \"no-cache\",\n  \"user-agent\": \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36\"\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [528, -384],
+      "id": "f030a077-a08c-466f-a5c2-f5c07e969496",
+      "name": "Livelo Request"
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.ESFERA_URL }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [528, -576],
+      "id": "da0c29ca-6705-447b-b567-4b3f558f834f",
+      "name": "Esfera Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// --- Shared transform logic (see scripts/transform-logic.js) ---\n// These helpers decode HTML entities, extract numeric values,\n// filter against blacklists, group by point value, and format reports.\n\nconst { decodificarEntidades, extrairPontos, agruparERanquear } = require('./transform-logic.js');\n\n// --- Configuration ---\nconst blacklist = (($env.LIVELO_BLACKLIST) || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);\nconst entradasParaRanking = [];\n\n// 1. Extract raw HTML from upstream node\nconst html = $input.first().json.data || '';\n\nif (!html) {\n  return [{ json: { erro: 'No HTML received from upstream node.' } }];\n}\n\n// 2. Locate the partner list wrapper element\nconst wrapperStart = html.indexOf('data-testid=\"div_PartnerList_cards_wrapper\"');\nif (wrapperStart === -1) {\n  return [{ json: { erro: 'Partner list wrapper not found in HTML. Site layout may have changed.' } }];\n}\n\nconst htmlWrapper = html.substring(wrapperStart);\nconst cards = htmlWrapper.split('<a ');\n\n// --- Simulated DOM parser: extracts content from a specific tag by depth-tracking ---\nconst getFirstTagContent = (htmlString, searchString) => {\n  const startIdx = htmlString.indexOf(searchString);\n  if (startIdx === -1) return null;\n  const tagEnd = htmlString.indexOf('>', startIdx);\n  if (tagEnd === -1) return null;\n  const contentStart = tagEnd + 1;\n  let depth = 1;\n  let i = contentStart;\n  while (i < htmlString.length && depth > 0) {\n    let nextOpen = htmlString.indexOf('<div', i);\n    let nextClose = htmlString.indexOf('</div', i);\n    if (nextClose === -1) break;\n    if (nextOpen !== -1 && nextOpen < nextClose) {\n      depth++;\n      i = nextOpen + 4;\n    } else {\n      depth--;\n      if (depth === 0) return htmlString.substring(contentStart, nextClose);\n      i = nextClose + 5;\n    }\n  }\n  return htmlString.substring(contentStart, i);\n};\n\n// --- Strips HTML tags and normalizes whitespace ---\nconst limparTexto = (str) => {\n  if (!str) return '';\n  let textoLimpo = str.replace(/</g, ' <');\n  textoLimpo = textoLimpo.replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '');\n  textoLimpo = textoLimpo.replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '');\n  textoLimpo = textoLimpo.replace(/<[^>]*>?/gm, '');\n  textoLimpo = textoLimpo.replace(/Ir para regras do parceiro/gi, '');\n  return textoLimpo.replace(/\\s+/g, ' ').trim();\n};\n\n// 3. Process each partner card\ncards.forEach((card, index) => {\n  if (index === 0) return;\n\n  const altMatch = card.match(/<img[^>]+alt=\"([^\"]+)\"/i);\n  if (!altMatch) return;\n\n  const imgAlt = altMatch[1];\n  let name = imgAlt.length > 5 ? imgAlt.substring(5).trim() : imgAlt.trim();\n  name = decodificarEntidades(name);\n\n  // Blacklist filter\n  const nameLower = name.toLowerCase();\n  if (blacklist.some(term => nameLower.includes(term))) return;\n\n  // Extract standard parity (BAU, PROMOTION)\n  let bauHtml = getFirstTagContent(card, 'data-testid=\"parity-card-BAU\"')\n             || getFirstTagContent(card, 'data-testid=\"parity-card-PROMOTION\"');\n  let textoNormal = '';\n  if (bauHtml) {\n    let flexHtml = getFirstTagContent(bauHtml, 'data-testid=\"div_Flex\"');\n    let alvoHtml = flexHtml || bauHtml;\n    textoNormal = decodificarEntidades(limparTexto(alvoHtml));\n  }\n\n  // Extract club parity — split on 'Clube' marker\n  let clubCard = getFirstTagContent(card, 'data-testid=\"parity-card-CLUB\"')\n              || getFirstTagContent(card, 'data-testid=\"parity-card-PROMOTION_ONLY_CLUB\"')\n              || getFirstTagContent(card, 'data-testid=\"parity-card-PROMOTION_CLUB\"');\n  let textoClube = '';\n  if (clubCard) {\n    const clubFull = decodificarEntidades(limparTexto(clubCard));\n    const partes = clubFull.split(/\\s*Clube\\s*/i);\n    if (partes[0].trim() && !textoNormal) textoNormal = partes[0].trim();\n    if (partes[1]) textoClube = partes[1].trim();\n  }\n\n  const limparEram = (t) => t ? t.replace(/\\s*Eram \\d+ pontos?/gi, '').trim() : '';\n  textoNormal = limparEram(textoNormal);\n  textoClube = limparEram(textoClube);\n\n  if (textoClube) {\n    entradasParaRanking.push({ nome: name, texto: `${textoClube} (club)`, valor: extrairPontos(textoClube) });\n  }\n  if (textoNormal) {\n    entradasParaRanking.push({ nome: name, texto: textoNormal, valor: extrairPontos(textoNormal) });\n  }\n});\n\n// 4. Group, rank, and format the report\nconst { relatorioFormatado, rankingEstruturado } = agruparERanquear(entradasParaRanking, 'Livelo');\n\nreturn [{\n  json: {\n    mensagemPronta: relatorioFormatado,\n    totalParceirosEncontrados: entradasParaRanking.length,\n    ranking: rankingEstruturado\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [752, -384],
+      "id": "3e18a03a-516b-4fd9-9eb4-8bdc32d73f65",
+      "name": "Format Message - Livelo"
+    },
+    {
+      "parameters": {
+        "jsCode": "// --- Shared transform logic (see scripts/transform-logic.js) ---\nconst { decodificarEntidades, extrairPontos, agruparERanquear } = require('./transform-logic.js');\n\n// --- Configuration ---\nconst blacklist = (($env.ESFERA_BLACKLIST) || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);\nconst entradasParaRanking = [];\n\n// 1. Parse JSON from upstream API response\nconst data = $input.first().json;\nconst items = data.items || [];\n\nif (items.length === 0) {\n  return [{ json: { erro: 'No items found in JSON response or unexpected structure.' } }];\n}\n\n// 2. Process each item — filter by type and blacklist\nitems.forEach(item => {\n  // Only process accumulation-type products\n  if (item.type !== 'accumulationProductType') return;\n\n  let name = item.displayName || '';\n  name = decodificarEntidades(name.trim());\n\n  // Blacklist filter\n  const nameLower = name.toLowerCase();\n  if (blacklist.some(term => nameLower.includes(term))) return;\n\n  const externalInfo = item.externalInfo || {};\n  // Fallback handles API typo ('amout' for 'amount')\n  const rawAmount = externalInfo.amout || externalInfo.amount || '';\n  const rule = externalInfo.rule || '';\n\n  const valorNumerico = extrairPontos(rawAmount);\n\n  if (valorNumerico > 0) {\n    entradasParaRanking.push({\n      nome: name,\n      texto: `${rawAmount} ${rule}`.trim(),\n      valor: valorNumerico\n    });\n  }\n});\n\n// 3. Group, rank, and format the report\nconst { relatorioFormatado, rankingEstruturado } = agruparERanquear(entradasParaRanking, 'Esfera');\n\nreturn [{\n  json: {\n    mensagemPronta: relatorioFormatado,\n    totalParceirosEncontrados: entradasParaRanking.length,\n    ranking: rankingEstruturado\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [752, -576],
+      "id": "18291cb5-7d65-40b3-bdc0-2d549b66ea35",
+      "name": "Format Message - Esfera"
+    },
+    {
+      "parameters": {
+        "amount": 10
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [976, -384],
+      "id": "d585bc10-32fa-41ce-a06b-e18ef8734425",
+      "name": "Wait Livelo",
+      "webhookId": "3896d31b-95fe-4455-af6a-bcb6ffa21d8c"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [976, -576],
+      "id": "95b4590b-9d07-437d-b345-1e29ad702b84",
+      "name": "Wait Esfera",
+      "webhookId": "99c4d0f1-defd-40cf-94c9-040d4771dac0"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 11
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [304, -336],
+      "id": "404cf3a4-3cc2-40ae-b384-3fcca6841b4c",
+      "name": "Cron Trigger (Daily @ 11:00)"
+    },
+    {
+      "parameters": {
+        "resource": "messages-api",
+        "instanceName": "={{ $env.EVOLUTION_INSTANCE_NAME }}",
+        "remoteJid": "={{ $env.WHATSAPP_GROUP_JID }}",
+        "messageText": "={{ $('Format Message - Esfera').item.json.mensagemPronta }}",
+        "options_message": {}
+      },
+      "type": "n8n-nodes-evolution-api.evolutionApi",
+      "typeVersion": 1,
+      "position": [1200, -576],
+      "id": "0d706a5a-6599-4a6c-a392-3b721b25d260",
+      "name": "Send Esfera Report",
+      "credentials": {
+        "evolutionApi": {
+          "id": "{{ $env.EVOLUTION_API_CREDENTIAL_ID }}",
+          "name": "Evolution API Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "messages-api",
+        "instanceName": "={{ $env.EVOLUTION_INSTANCE_NAME }}",
+        "remoteJid": "={{ $env.WHATSAPP_GROUP_JID }}",
+        "messageText": "={{ $('Format Message - Livelo').item.json.mensagemPronta }}",
+        "options_message": {}
+      },
+      "type": "n8n-nodes-evolution-api.evolutionApi",
+      "typeVersion": 1,
+      "position": [1200, -384],
+      "id": "bb852290-88f4-41d6-b98f-27cc4d8775fd",
+      "name": "Send Livelo Report",
+      "credentials": {
+        "evolutionApi": {
+          "id": "{{ $env.EVOLUTION_API_CREDENTIAL_ID }}",
+          "name": "Evolution API Account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1424, -480],
+      "id": "be8c142a-e3a2-4a07-a418-77a4deab8e58",
+      "name": "END"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [288, -656],
+      "id": "e79345c6-6fbf-428c-baba-78fa4e505441",
+      "name": "Manual Trigger"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Livelo Request": {
+      "main": [
+        [
+          {
+            "node": "Format Message - Livelo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Esfera Request": {
+      "main": [
+        [
+          {
+            "node": "Format Message - Esfera",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Message - Esfera": {
+      "main": [
+        [
+          {
+            "node": "Wait Esfera",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Message - Livelo": {
+      "main": [
+        [
+          {
+            "node": "Wait Livelo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cron Trigger (Daily @ 11:00)": {
+      "main": [
+        [
+          {
+            "node": "Livelo Request",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Esfera Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Esfera": {
+      "main": [
+        [
+          {
+            "node": "Send Esfera Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Livelo": {
+      "main": [
+        [
+          {
+            "node": "Send Livelo Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Esfera Report": {
+      "main": [
+        [
+          {
+            "node": "END",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Livelo Report": {
+      "main": [
+        [
+          {
+            "node": "END",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Livelo Request",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Esfera Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "timezone": "America/Sao_Paulo",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "00000000-0000-0000-0000-000000000000",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "id": "SANITIZED_WORKFLOW_ID",
+  "tags": [
+    {
+      "id": "TAG_LOYALTY",
+      "name": "loyalty-points"
+    }
+  ]
+}
